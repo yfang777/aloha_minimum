@@ -142,10 +142,91 @@ class CalibrationTests(unittest.TestCase):
         main.main(["calibrate", "both", "--dry-run"])
         self.assertIn("Warning", self.output.getvalue())
         self.assertIn("ID 5 offset=-6 -> -4", self.output.getvalue())
+        self.assertIn("shadow_right ID 1: profile_velocity=2000 -> 0", self.output.getvalue())
+        self.assertIn("shadow_right ID 1: profile_acceleration=300 -> 0", self.output.getvalue())
         self.assertEqual(self.connect.call_count, 4)
         with self.assertRaisesRegex(RuntimeError, r"ID 5: position 3095 outside \[648, 3094\]"):
             main.main(["calibrate", "left"])
         self.assert_untouched()
+
+    def test_shadow_right_profiles_fixed_without_offset_changes(self):
+        right = self.devices["shadow_right"]
+        for i in range(1, 9):
+            struct.pack_into("<II", right.rows[i], 108, 300, 2000)
+        with self.assertRaisesRegex(RuntimeError, "profile velocity is 2000"):
+            main.main(["status", "both"])
+        self.assert_untouched()
+
+        main.main(["calibrate", "both"])
+        # The primary IDs also address their paired motors for RAM writes.
+        ids = bytes([1, 2, 4, 6, 7, 8])
+        self.assertEqual(right.writes, [(112, ids), (108, ids)])
+        self.assertFalse(any(d.writes for d in self.devices.values() if d is not right))
+        self.assertTrue(all(row[108:116] == bytes(8) for row in right.rows.values()))
+        self.assertIn(
+            "shadow_right IDs 1,2,3,4,5,6,7,8: profile_velocity=2000 -> 0", self.output.getvalue()
+        )
+        self.assertIn("verified profile_velocity=0", self.output.getvalue())
+        self.assertIn("verified profile_acceleration=0", self.output.getvalue())
+        main.main(["status", "both"])
+        main.main(["calibrate", "both"])
+        self.assertEqual(len(right.writes), 2)
+        (backup,) = (self.root / "calibrations").glob("*.json")
+        data = json.loads(backup.read_text())["shadow_right"]
+        self.assertEqual(data["proposed_offsets"], {})
+        self.assertEqual(data["poses"][0]["profiles"]["profile_velocity"]["3"], 2000)
+        self.assertEqual(data["poses"][0]["profiles"]["profile_acceleration"]["5"], 300)
+        self.assertEqual(data["proposed_profiles"]["profile_velocity"]["3"], 0)
+
+    def test_selected_master_secondary_and_gripper_profiles(self):
+        struct.pack_into("<I", self.master.rows[3], 108, 300)
+        struct.pack_into("<I", self.master.rows[9], 112, 2000)
+        struct.pack_into("<I", self.shadow.rows[9], 112, 2000)
+        shift(self.master, 5, 1)
+        main.main(["calibrate", "left", "--role", "master"])
+        self.assertEqual(self.master.writes, [(HOMING_OFFSET, b"\x05"), (112, b"\x09"), (108, b"\x03")])
+        self.master.robot.inspect()
+        self.assertFalse(self.shadow.writes)
+        self.assertEqual(register(self.shadow.rows[9], 112), 2000)
+
+    def test_partial_profile_write_restores_both_profiles_and_offsets(self):
+        shift(self.master, 5, 2)
+        for i in (2, 3, 4):
+            struct.pack_into("<II", self.shadow.rows[i], 108, 300, 2000 + i)
+        struct.pack_into("<I", self.shadow.rows[8], 108, 300)
+        original = {i: bytes(row) for i, row in self.shadow.rows.items()}
+        self.shadow.ignore = 8
+        with self.assertRaisesRegex(RuntimeError, "shadow_left ID 8: profile_acceleration readback"):
+            main.main(["calibrate", "left"])
+        self.assertEqual(self.shadow.rows, original)
+        self.assertEqual(offset(self.master, 5), 0)
+        self.assertIn("restored original profile_velocity", self.output.getvalue())
+        self.assertNotIn("Calibration complete", self.output.getvalue())
+
+    def test_ignored_secondary_profile_write_is_detected(self):
+        for i in (2, 3):
+            struct.pack_into("<I", self.master.rows[i], 112, 2000)
+        self.master.ignore = 3
+        with self.assertRaisesRegex(RuntimeError, "ID 3: profile_velocity readback"):
+            main.main(["calibrate", "left"])
+        self.assertEqual(register(self.master.rows[2], 112), 2000)
+        self.assertEqual(register(self.master.rows[3], 112), 2000)
+
+    def test_profile_guard_checks_torque_again_before_writing(self):
+        struct.pack_into("<I", self.master.rows[1], 112, 2000)
+        bus = self.master.robot.bus
+        write = bus.write_profile
+
+        def enable_before_write(*args):
+            self.master.rows[9][TORQUE] = 1
+            write(*args)
+
+        with (
+            patch.object(bus, "write_profile", enable_before_write),
+            self.assertRaisesRegex(RuntimeError, "torque must be off"),
+        ):
+            main.main(["calibrate", "left", "--role", "master"])
+        self.assertFalse(self.master.writes)
 
     def test_both_drive_directions_and_signed_backup(self):
         for device in (self.master, self.shadow):
@@ -278,11 +359,33 @@ class CalibrationTests(unittest.TestCase):
             main.main(["calibrate", "left"])
         self.assert_untouched()
 
+    def test_right_shoulder_aligned_before_write_keeps_offset_and_applies_profiles(self):
+        right = self.devices["shadow_right"]
+        shift(self.master, 3, 1)
+        struct.pack_into("<i", right.rows[3], HOMING_OFFSET, -6)
+        for i in range(1, 9):
+            struct.pack_into("<II", right.rows[i], 108, 300, 2000)
+        # Recorded initial differences [1, 1, 1, 2, 2], then equality at the pre-write check.
+        pairs = iter([(858, 857), (858, 857), (859, 858), (859, 857), (859, 857)])
+
+        def shoulder_reading(robot, **kwargs):
+            if robot.name == "shadow_right":
+                for i, value in enumerate(next(pairs, (858, 858)), start=2):
+                    struct.pack_into("<i", right.rows[i], 132, value)
+            return read_pose(robot, **kwargs)
+
+        with patch("scripts.calibrate.read_pose", side_effect=shoulder_reading):
+            main.main(["calibrate", "both"])
+        self.assertIn("shadow_right ID 3: already aligned, keeping offset -6", self.output.getvalue())
+        self.assertEqual(offset(right, 3), -6)
+        self.assertEqual([address for address, _ in right.writes], [112, 108])
+        self.assertEqual(self.master.writes, [(HOMING_OFFSET, b"\x03")])
+        main.main(["status", "both"])
+
     def test_changes_before_writing_still_abort(self):
         for delta, error in (
             (5, "unstable position"),
             (2, "alignment changed"),
-            (-1, "difference disappeared"),
             (-2, "reversed"),
         ):
             with self.subTest(delta=delta):
@@ -294,6 +397,7 @@ class CalibrationTests(unittest.TestCase):
                     return changes
 
                 with (
+                    patch("scripts.calibrate.ALIGNMENT_TICKS", 1),
                     patch("scripts.calibrate.propose", side_effect=moved),
                     self.assertRaisesRegex(RuntimeError, error),
                 ):
@@ -359,7 +463,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(offset(self.master, 3), 0)
         self.assertEqual(len(self.master.writes), 2)
 
-    def test_correct_eeprom_value_but_bad_alignment_restores_original_offset(self):
+    def calibrate_with_two_tick_residual(self):
         shift(self.master, 3, 3)
         write = self.master.robot.bus.write_homing_offset
 
@@ -368,11 +472,20 @@ class CalibrationTests(unittest.TestCase):
             if new:
                 shift(self.master, motor, 2)
 
+        with patch.object(self.master.robot.bus, "write_homing_offset", misaligned):
+            main.main(["calibrate", "left", "--role", "master"])
+
+    def test_two_tick_residual_at_alignment_limit(self):
+        self.calibrate_with_two_tick_residual()
+        self.assertEqual(offset(self.master, 3), 3)
+        self.assertIn("verified offset 3, difference -2 ticks", self.output.getvalue())
+
+    def test_correct_eeprom_value_but_bad_alignment_restores_original_offset(self):
         with (
-            patch.object(self.master.robot.bus, "write_homing_offset", misaligned),
+            patch("scripts.calibrate.ALIGNMENT_TICKS", 1),
             self.assertRaisesRegex(RuntimeError, "residual difference -2 ticks"),
         ):
-            main.main(["calibrate", "left", "--role", "master"])
+            self.calibrate_with_two_tick_residual()
         self.assertEqual(offset(self.master, 3), 0)
         self.assertEqual(len(self.master.writes), 2)
 

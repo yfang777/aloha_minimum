@@ -85,7 +85,9 @@ class Motors:
             if row[68] == 2:
                 self.reply(i, b"", error)
         elif op == 0x83:
-            assert address in (GOAL, TORQUE)
+            assert address in (GOAL, TORQUE, 108, 112)
+            if address in (108, 112):
+                assert size == 4 and not any(row[TORQUE] for row in self.rows.values())
             self.writes.append((address, params[:: size + 1]))
             for k in range(0, len(params), size + 1):
                 i = params[k]

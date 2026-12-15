@@ -5,12 +5,13 @@ import unittest
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from io import StringIO
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import main
-from scripts.teleop import map_gripper, run
+from scripts.teleop import map_gripper, move_to_start, run
 from src.bus import GOAL, TORQUE
 from src.config import (
     CONFIG_PATH,
@@ -164,6 +165,51 @@ class ControlTests(unittest.TestCase):
             self.arm.enable()
         self.assertEqual(self.shadow.writes, [(GOAL, bytes(PRIMARY))])
 
+    def test_wrist_goal_tolerance_before_and_after_torque_on(self):
+        for stage in ("goals", "torque"):
+            for delta in (-3, -2, -1, 1, 2, 3):
+                with self.subTest(stage=stage, delta=delta):
+                    master = Motors(self.cfg, "master_left")
+                    row = master.rows[7]
+                    struct.pack_into("<i", row, 132, 2533)
+                    bus = master.robot.bus
+                    write = getattr(bus, stage)
+
+                    def shifted_register(*args, write=write, row=row, delta=delta):
+                        write(*args)
+                        struct.pack_into("<i", row, GOAL, 2533 + delta)
+
+                    with patch.object(bus, stage, shifted_register):
+                        if abs(delta) <= 2:
+                            master.robot.enable()
+                            self.assertEqual(master.robot.goals[7], 2533)
+                            self.assertEqual(row[TORQUE], 1)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "ID 7: goal .*expected 2533"):
+                                master.robot.enable()
+                            self.assertEqual(row[TORQUE], int(stage == "torque"))
+
+    def test_goal_tolerance_does_not_expand_motor_limits(self):
+        row = self.shadow.rows[7]
+        low = self.arm.config.min_ticks[6]
+        struct.pack_into("<i", row, 132, low)
+        self.arm.enable()
+        struct.pack_into("<i", row, GOAL, low - 1)
+        with self.assertRaisesRegex(RuntimeError, "ID 7: goal"):
+            self.arm.read()
+
+    def test_secondary_goal_readback_during_tracking(self):
+        self.arm.enable()
+        state = self.arm.read()
+        self.arm.command(state.position, state, 0.02)
+        for delta in (-2, 2, -3, 3):
+            struct.pack_into("<i", self.shadow.rows[3], GOAL, self.arm.goals[2] + delta)
+            if abs(delta) <= 2:
+                self.arm.read()
+            else:
+                with self.assertRaisesRegex(RuntimeError, "ID 3: goal"):
+                    self.arm.read()
+
     def test_fault_and_lost_reply_are_fatal(self):
         self.shadow.alert[8] = 0x80
         with self.assertRaisesRegex(OSError, "ID 8"):
@@ -216,24 +262,91 @@ class ControlTests(unittest.TestCase):
             self.assertTrue(all(r[TORQUE] for r in devices["shadow_" + side].rows.values()))
             self.assertFalse(any(r[TORQUE] for r in devices["master_" + side].rows.values()))
 
-    def test_aborted_start_does_not_write(self):
+    def test_teleop_starts_without_keyboard_confirmation(self):
         with (
             patch("main.connect", self.connect),
-            patch("builtins.input", return_value=""),
+            patch("builtins.input", side_effect=AssertionError("unexpected prompt")),
+            patch("main.run") as run_teleop,
             redirect_stdout(StringIO()),
         ):
             main.main(["teleop", "left"])
-        self.assertFalse(any(d.writes for d in self.devices.values()))
+        run_teleop.assert_called_once()
+        self.assertEqual(list(run_teleop.call_args.args[0]), ["left"])
 
-    def test_startup_step_and_goal_readback(self):
+    def test_ros_startup_moves_arms_then_grippers(self):
+        master = self.devices["master_left"]
+        devices = (master, self.shadow)
+        robots = tuple(device.robot for device in devices)
+        targets = (
+            (*self.cfg.start, sum(master.robot.config.gripper) / 2),
+            (*self.cfg.start, self.arm.config.gripper[0]),
+        )
+        for device in devices:
+            device.pose(7, 0.74)
+            device.pose(9, 0.25)
+            device.robot.enable()
+            device.writes.clear()
+
+        history = []
+
+        def samples():
+            while True:
+                yield time.monotonic(), master.robot.read(), self.arm.read()
+                history.append(tuple(robot.goals.copy() for robot in robots))
+
+        stream = samples()
+        move_to_start(robots, targets, stream, self.cfg.hz)
+        next(stream)
+        self.assertEqual(len(history), 75)
+        for index, device in enumerate(devices):
+            self.assertEqual(device.writes, [(GOAL, bytes(PRIMARY[:-1]))] * 50 + [(GOAL, b"\x09")] * 25)
+            start = ticks(0.74)
+            end = ticks(self.cfg.start[4])
+            for step in range(50):
+                self.assertAlmostEqual(
+                    history[step][index][7], start + (end - start) * step / 49, delta=1
+                )
+                self.assertEqual(history[step][index][9], ticks(0.25))
+            for step in range(25):
+                self.assertEqual(history[50 + step][index][7], end)
+                expected = ticks(0.25) + (ticks(targets[index][-1]) - ticks(0.25)) * step / 24
+                self.assertAlmostEqual(history[50 + step][index][9], expected, delta=1)
+            self.assertEqual(history[-1][index][9], ticks(targets[index][-1]))
+
+    def test_command_step_and_goal_readback(self):
         self.arm.enable()
         state = self.arm.read()
         self.shadow.ignore = 1
-        sent = self.arm.command([0.4, *state.position[1:]], state, 0.02, startup=True)
+        sent = self.arm.command([0.4, *state.position[1:]], state, 0.02)
         self.assertGreater(sent[0], 0)
-        self.assertLessEqual(sent[0], 0.5 * 0.02)
+        self.assertLessEqual(sent[0], math.pi * 0.02)
         with self.assertRaisesRegex(RuntimeError, "ID 1: goal"):
             self.arm.read()
+
+    def test_startup_finishes_long_moves_without_exceeding_velocity_limit(self):
+        master = self.devices["master_left"]
+        for i in (4, 5):
+            master.pose(i, master.robot.config.lower[2])
+        master.robot.enable()
+        self.arm.enable()
+        target = (*self.cfg.start, sum(master.robot.config.gripper) / 2)
+        elbow = [master.robot.goals[4]]
+
+        def samples():
+            while True:
+                yield time.monotonic(), master.robot.read(), self.arm.read()
+                elbow.append(master.robot.goals[4])
+
+        move_to_start(
+            (master.robot, self.arm),
+            (target, (*self.cfg.start, self.arm.config.gripper[0])),
+            samples(),
+            self.cfg.hz,
+        )
+        self.assertEqual(elbow[-1], ticks(self.cfg.start[2]))
+        self.assertGreater(len(elbow), 75)
+        for before, after in pairwise(elbow):
+            self.assertLessEqual(abs(after - before) * RAD_PER_TICK, math.pi / self.cfg.hz)
 
     def test_bad_gripper_settings_block_all_motion(self):
         self.shadow.rows[9][38] = 101
@@ -252,7 +365,8 @@ class ControlTests(unittest.TestCase):
         master = self.devices["master_left"]
         pair = {"left": (master.robot, self.arm)}
         with (
-            patch("scripts.teleop.feedback", return_value=[(time.monotonic() + 30, None, None)]),
+            patch("scripts.teleop.move_to_start"),
+            patch("scripts.teleop.feedback", return_value=[(time.monotonic() + 5.5, None, None)]),
             self.assertRaisesRegex(RuntimeError, "did not settle"),
         ):
             run(pair, self.cfg)

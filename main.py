@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 
+from scripts import return_pose
 from scripts.calibrate import calibrate
 from scripts.teleop import run
 from src.bus import connect
@@ -32,10 +33,18 @@ def arguments(argv):
 
     side_command("status", "Read arm positions and motor settings without writes")
     side_command("release", "Disable torque on supported arms and verify all motors")
+    returning = side_command("return", "Return to saved poses, then confirm torque-off with RELEASE")
+    returning.add_argument(
+        "--duration",
+        type=float,
+        default=return_pose.MIN_DURATION,
+        help="Minimum return time in seconds (at least 5)",
+    )
     calibration = commands.add_parser(
         "calibrate",
-        help="Calibrate paired motors and save offsets automatically",
-        description="With arms supported, unloaded and torque off, write verified corrections to EEPROM "
+        help="Calibrate paired offsets and motor profiles",
+        description="With arms supported, unloaded and torque off, correct paired homing offsets in EEPROM "
+        "and set profile velocity and acceleration to zero in RAM. Writes and verifies changes "
         "without prompting. Use --dry-run to preview.",
     )
     calibration.add_argument("side", choices=(*SIDES, "both"))
@@ -44,11 +53,11 @@ def arguments(argv):
     )
     mode = calibration.add_mutually_exclusive_group()
     mode.add_argument(
-        "--dry-run", action="store_true", help="Read live offsets and positions without writes"
+        "--dry-run", action="store_true", help="Preview live offset and profile changes without writes"
     )
     # Older scripts explicitly selected the behavior that is now the default.
     mode.add_argument("--apply", dest="dry_run", action="store_false", help=argparse.SUPPRESS)
-    teleop = side_command("teleop", "Move to the starting pose and follow the master")
+    teleop = side_command("teleop", "Move to the starting pose without prompting and follow the master")
     teleop.add_argument("--record", action="store_true", help="Record RGB and joint data")
     teleop.add_argument("--task", help="Episode folder under datasets/ (default: teleop)")
     args = parser.parse_args(argv)
@@ -99,6 +108,12 @@ def main(argv=None):
     cfg = load_config()
     roles = (args.role,) if args.role else ROLES
     arms = [cfg.arms[f"{role}_{side}"] for side in sides for role in roles]
+    if args.command == "return":
+        targets = return_pose.load_targets(arms, args.duration)
+        return_pose.preview(targets, args.duration)
+        if args.dry_run:
+            print("No devices opened.")
+            return
     if args.command == "calibrate":
         with ExitStack() as stack:
             robots = [Robot(arm, stack.enter_context(connect(arm))) for arm in arms]
@@ -124,12 +139,12 @@ def main(argv=None):
             state = robot.inspect()
             print(f"{robot.name} radians:", *(f"{q:.4f}" for q in state.position))
             robots[robot.name] = robot
+        if args.command == "return":
+            return return_pose.run(robots, targets, args.duration)
         if args.command != "teleop":
             return
         pairs = {s: (robots[f"master_{s}"], robots[f"shadow_{s}"]) for s in sides}
-        print("Check supports, clearance and gripper calibration. Startup moves both arms per side.")
-        if input("Type START to move to the starting pose: ") != "START":
-            return
+        print("Keep clear. Starting arms (~1 s), then grippers (~0.5 s).", flush=True)
         with recording as recorder:
             try:
                 run(pairs, cfg, recorder)

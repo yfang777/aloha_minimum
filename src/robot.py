@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from math import isfinite, pi
 
-from .bus import GOAL, HOMING_OFFSET, TORQUE, Bus
+from .bus import GOAL, HOMING_OFFSET, PROFILE_REGISTERS, TORQUE, Bus
 from .config import (
     IDS,
     JOINTS,
@@ -17,9 +17,12 @@ from .config import (
 )
 
 MAX_AGE = 0.1
+ALIGNMENT_TICKS = 2
 PAIR_TOLERANCE = 0.05
 TRACKING_TOLERANCE = 0.15
 RAD_PER_SECOND = 0.229 * 2 * pi / 60
+# aloha_local/puppet_modes_{left,right}.yaml and the Interbotix master defaults.
+PROFILE_TARGETS = {"profile_acceleration": 0, "profile_velocity": 0}
 
 
 @dataclass(frozen=True)
@@ -39,12 +42,20 @@ def register(row, address, size=4, signed=False):
     return int.from_bytes(row[address : address + size], "little", signed=signed)
 
 
+def max_step_ticks(period: float) -> int:
+    """Both arm models specify a joint velocity limit of pi radians per second."""
+    if not 0.01 <= period <= 0.1:
+        raise ValueError("Invalid control period")
+    return int(pi * period / RAD_PER_TICK)
+
+
 class Robot:
     def __init__(self, config: ArmConfig, bus: Bus):
         self.config = config
         self.name = config.name
         self.bus = bus
         self.goals = {}
+        self.alignment_ticks = ALIGNMENT_TICKS
         self.expected_torque = {}
         self.next_health = 0.0
 
@@ -77,8 +88,8 @@ class Robot:
                     f"ticks={register(row, 132, signed=True)}  "
                     f"limits=[{register(row, 52)}, {register(row, 48)}]"
                 )
-            checks["profile acceleration"] = (register(row, 108), 0)
-            checks["profile velocity"] = (register(row, 112), 0)
+            for field, target in PROFILE_TARGETS.items():
+                checks[field.replace("_", " ")] = (register(row, PROFILE_REGISTERS[field]), target)
             for field, (actual, expected) in checks.items():
                 if actual != expected:
                     message = f"{field} is {actual}, expected {expected}"
@@ -96,10 +107,10 @@ class Robot:
         # Decode these same bytes so the report and checks cannot disagree.
         return self._decode(stamp, {i: row[GOAL:] for i, row in rows.items()}, errors)
 
-    def read(self) -> State:
-        if self.expected_torque and time.monotonic() >= self.next_health:
+    def read(self, *, check_health=False) -> State:
+        if check_health or (self.expected_torque and time.monotonic() >= self.next_health):
             for i, row in self.bus.read(TORQUE, 7).items():
-                if row[6] or row[0] != self.expected_torque[i]:
+                if row[6] or (i in self.expected_torque and row[0] != self.expected_torque[i]):
                     raise RuntimeError(f"{self.name} ID {i}: fault {row[6]:#x}, torque {row[0]}")
             self.next_health = time.monotonic() + 0.1
 
@@ -111,9 +122,14 @@ class Robot:
         for i in IDS:
             goal, raw_effort, raw_speed, count = struct.unpack("<i6xhii", rows[i])
             primary = SECONDARY_TO_PRIMARY.get(i, i)
-            if primary in self.goals and self.goals[primary] != goal:
-                errors.append(f"ID {i}: goal {goal}, expected {self.goals[primary]}")
             lo, hi = self.config.min_ticks[i - 1], self.config.max_ticks[i - 1]
+            expected = self.goals.get(primary)
+            if expected is not None and (
+                abs(goal - expected) > self.alignment_ticks or not lo <= goal <= hi
+            ):
+                errors.append(
+                    f"ID {i}: goal {goal}, expected {expected} ±{self.alignment_ticks} ticks within [{lo}, {hi}]"
+                )
             if not lo <= count <= hi:
                 joint = JOINTS[PRIMARY.index(primary)] + (
                     "_secondary" if i in SECONDARY_TO_PRIMARY else ""
@@ -136,23 +152,37 @@ class Robot:
         return state
 
     def validate(self, position, tolerance=0.0):
-        if len(position) != 7 or not all(map(isfinite, position)):
-            raise ValueError(f"{self.name}: expected seven finite joint positions")
+        if len(position) not in (6, 7) or not all(map(isfinite, position)):
+            raise ValueError(f"{self.name}: expected six arm positions and an optional gripper position")
         for joint, q, lo, hi in zip(JOINTS, position, self.config.lower, self.config.upper):
             if not lo - tolerance <= q <= hi + tolerance:
                 raise ValueError(f"{self.name}/{joint}: {q:.5f} outside [{lo}, {hi}]")
 
-    def enable(self):
-        """Seed measured goals and verify both motors of each pair before torque-on."""
-        state = self.read()
-        self.goals = {i: state.counts[i] for i in PRIMARY}
+    def seed(self, state: State, *, gripper=True, alignment_ticks=ALIGNMENT_TICKS):
+        """Hold measured positions. A return leaves the gripper under its existing control."""
+        state.check_fresh()
+        motors = PRIMARY if gripper else PRIMARY[:-1]
+        self.alignment_ticks = alignment_ticks
+        self.goals = {i: state.counts[i] for i in motors}
         self.bus.goals(self.goals)
-        verified = self.read()
+
+    def verify_seed(self):
+        if not all(i in self.goals for i in PRIMARY[:-1]):
+            raise RuntimeError(f"{self.name}: missing initial arm goals")
+        verified = self.read(check_health=True)
         if any(abs(verified.counts[i] - goal) * RAD_PER_TICK > 0.05 for i, goal in self.goals.items()):
             raise RuntimeError(f"{self.name}: arm moved before torque-on")
-        self.bus.torque(IDS, True)
-        self.expected_torque = dict.fromkeys(IDS, True)
-        self.check_tracking(self.read())
+
+    def enable_seeded(self):
+        self.verify_seed()
+        motors = IDS if 9 in self.goals else IDS[:-1]
+        self.bus.torque(motors, True)
+        self.expected_torque = dict.fromkeys(motors, True)
+        self.check_tracking(self.read(check_health=True))
+
+    def enable(self):
+        self.seed(self.read())
+        self.enable_seeded()
 
     def release(self, motors=IDS):
         self.bus.torque(motors, False)
@@ -160,31 +190,26 @@ class Robot:
         for i in motors:
             self.goals.pop(i, None)
 
-    def check_tracking(self, state):
+    def check_tracking(self, state, tolerance=TRACKING_TOLERANCE):
         for i in PRIMARY[:-1]:
-            if (
-                i in self.goals
-                and abs(self.goals[i] - state.counts[i]) * RAD_PER_TICK > TRACKING_TOLERANCE
-            ):
+            if i in self.goals and abs(self.goals[i] - state.counts[i]) * RAD_PER_TICK > tolerance:
                 raise RuntimeError(f"{self.name} ID {i}: arm tracking error")
 
-    def command(self, target, state: State, period: float, *, startup=False):
-        """Bound each step from the last verified goal, including gripper handoff."""
+    def command(self, target, state: State, period: float, *, motors=PRIMARY):
+        """Send the selected joints and keep the other motors at their last goals."""
         self.validate(target)
-        if not all(self.expected_torque.get(i) for i in IDS):
+        required = IDS if 9 in motors else IDS[:-1]
+        if not all(self.expected_torque.get(i) for i in required):
             raise RuntimeError(f"{self.name}: torque has not been enabled")
         lo, hi = self.config.gripper
-        if not lo <= target[-1] <= hi:
+        if 9 in motors and (len(target) != 7 or not lo <= target[-1] <= hi):
             raise ValueError(f"{self.name}: gripper target outside calibration")
         goals = {}
-        if not 0.01 <= period <= 0.1:
-            raise ValueError("Invalid control period")
+        step = max_step_ticks(period)
         for i, q in zip(PRIMARY, target):
+            if i not in motors:
+                continue
             previous = self.goals[i]
-            speed = pi
-            if startup:
-                speed = 1.0 if i == 9 else 0.5
-            step = int(speed * period / RAD_PER_TICK)
             goal = min(previous + step, max(previous - step, ticks(q)))
             if not self.config.min_ticks[i - 1] <= goal <= self.config.max_ticks[i - 1]:
                 raise ValueError(f"{self.name} ID {i}: invalid goal {goal}")
@@ -192,5 +217,5 @@ class Robot:
         self.check_tracking(state)
         state.check_fresh()
         self.bus.goals(goals)
-        self.goals = goals
-        return tuple((goals[i] - 2048) * RAD_PER_TICK for i in PRIMARY)
+        self.goals.update(goals)
+        return tuple((self.goals[i] - 2048) * RAD_PER_TICK for i in PRIMARY if i in self.goals)

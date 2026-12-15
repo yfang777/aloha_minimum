@@ -11,12 +11,13 @@ from pathlib import Path
 
 import dynamixel_sdk as sdk
 
-from .config import IDS, LEGACY_ROLE, SECONDARY_TO_PRIMARY, Device
+from .config import IDS, LEGACY_ROLE, PRIMARY, SECONDARY_TO_PRIMARY, Device
 
 BAUD = 1_000_000
 HOMING_OFFSET = 20
 MAX_OFFSET = 1024  # Single-turn position mode
 TORQUE = 64
+PROFILE_REGISTERS = {"profile_velocity": 112, "profile_acceleration": 108}
 GOAL = 116
 
 
@@ -93,12 +94,31 @@ class Bus:
     def goals(self, targets: dict[int, int]):
         self._write(GOAL, 4, targets)
 
+    def _require_torque_off(self):
+        if any(row[0] for row in self.read(TORQUE, 1).values()):
+            raise RuntimeError(f"{self.name}: torque must be off before calibration")
+
+    def write_profile(self, field: str, current: dict[int, int], target: dict[int, int]):
+        """Update one RAM register. Calibration verifies all nine physical IDs afterward."""
+        if field not in PROFILE_REGISTERS or any(not 0 <= target[i] <= 32767 for i in IDS):
+            raise ValueError(f"{self.name}: invalid profile setting {field}")
+        changes = {i: target[i] for i in PRIMARY if current[i] != target[i]}
+        # A primary RAM write also reaches its secondary. Restore distinct values last.
+        secondary = {
+            i: target[i]
+            for i, primary in SECONDARY_TO_PRIMARY.items()
+            if target[i] != changes.get(primary, current[i])
+        }
+        for values in (changes, secondary):
+            if values:
+                self._require_torque_off()
+                self._write(PROFILE_REGISTERS[field], 4, values)
+
     def write_homing_offset(self, motor: int, offset: int):
         """Address a single physical secondary motor. The caller verifies position and readback."""
         if motor not in SECONDARY_TO_PRIMARY or not -MAX_OFFSET <= offset <= MAX_OFFSET:
             raise ValueError(f"{self.name} ID {motor}: invalid homing offset target {offset}")
-        if any(row[0] for row in self.read(TORQUE, 1).values()):
-            raise RuntimeError(f"{self.name}: torque must be off before calibration")
+        self._require_torque_off()
         result, error = self.packet.write4ByteTxRx(self.port, motor, HOMING_OFFSET, offset & 0xFFFFFFFF)
         self._check(result, f"ID {motor} write homing offset")
         if error:

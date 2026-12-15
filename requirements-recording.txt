@@ -1,0 +1,4 @@
+-r requirements.txt
+numpy==2.4.6
+h5py==3.16.0
+pyrealsense2==2.59.2.11152

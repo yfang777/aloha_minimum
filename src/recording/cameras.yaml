@@ -1,0 +1,10 @@
+# RealSense RGB streams. Use SDK serial numbers here. The USB/ASIC serial
+# numbers in the comments match the workstation's existing device labels.
+width: 640
+height: 480
+fps: 30
+cameras:
+  cam_high: "239222303383"  # D455, USB 235523060316
+  cam_low:  "234322302139"  # D455, USB 224223130513
+  cam_d405: "130322271320"  # D405, USB 219323070012, mount unconfirmed
+  cam_d405_2: "130322270735"  # D405, USB 227123070383, mount unconfirmed

@@ -1,0 +1,27 @@
+# All angles are motor radians. Each side specifies [closed, open].
+hz: 50
+start: [0, -0.96, 1.16, 0, -0.30, 0]
+trigger: 0.0
+arms:
+  master_left:  {serial: FT94VYWH, gripper: [-0.0307, 0.3083]}
+  master_right: {serial: FT94VQP2, gripper: [-0.0307, 0.3083]}
+  shadow_left:  {serial: FT94VP6Z, gripper: [0.04601942363656923, 1.491]}
+  # Copied from the left. Verify on the right arm before use.
+  shadow_right: {serial: FT94VPSU, gripper: [0.04601942363656923, 1.491]}
+
+# Motor arrays are indexed by physical ID (1..9, including both secondary motors).
+# Joint limits follow waist, shoulder, elbow, forearm_roll, wrist_angle, wrist_rotate.
+master:
+  models: [1020, 1020, 1020, 1020, 1020, 1020, 1020, 1020, 1070]
+  drive: [0, 0, 1, 0, 1, 0, 1, 0, 0]
+  min_ticks: [0, 819, 819, 648, 648, 0, 910, 0, 0]
+  max_ticks: [4095, 3345, 3345, 3094, 3094, 4095, 3447, 4095, 4095]
+  lower: [-3.14158265, -1.88495559, -2.14675498, -3.14158265, -1.74532925, -3.14158265]
+  upper: [ 3.14158265,  1.98967535,  1.60570291,  3.14158265,  2.14675498,  3.14158265]
+shadow:
+  models: [1120, 1120, 1120, 1120, 1120, 1120, 1120, 1020, 1020]
+  drive: [0, 1, 0, 1, 0, 0, 1, 0, 0]
+  min_ticks: [0, 763, 763, 898, 898, 0, 830, 0, 0]
+  max_ticks: [4095, 2867, 2867, 3117, 3117, 4095, 3504, 4095, 4095]
+  lower: [-3.14158265, -1.97,       -1.76278254, -3.14158265, -1.86750230, -3.14158265]
+  upper: [ 3.14158265,  1.25663706,  1.64,        3.14158265,  2.23402144,  3.14158265]

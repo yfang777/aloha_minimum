@@ -5,7 +5,18 @@ import time
 from dataclasses import dataclass
 from math import isfinite, pi
 
-from .bus import GOAL, HOMING_OFFSET, PROFILE_REGISTERS, TORQUE, Bus
+from .bus import (
+    CURRENT_LIMIT,
+    GOAL,
+    GOAL_CURRENT,
+    HOMING_OFFSET,
+    LIMIT_REGISTERS,
+    MAX_GRIPPER_CURRENT,
+    OPERATING_MODE,
+    PROFILE_REGISTERS,
+    TORQUE,
+    Bus,
+)
 from .config import (
     IDS,
     JOINTS,
@@ -21,8 +32,6 @@ ALIGNMENT_TICKS = 2
 PAIR_TOLERANCE = 0.05
 TRACKING_TOLERANCE = 0.15
 RAD_PER_SECOND = 0.229 * 2 * pi / 60
-# aloha_local/puppet_modes_{left,right}.yaml and the Interbotix master defaults.
-PROFILE_TARGETS = {"profile_acceleration": 0, "profile_velocity": 0}
 
 
 @dataclass(frozen=True)
@@ -40,6 +49,15 @@ class State:
 
 def register(row, address, size=4, signed=False):
     return int.from_bytes(row[address : address + size], "little", signed=signed)
+
+
+def gripper_current(row) -> tuple[int, int]:
+    return register(row, GOAL_CURRENT, 2, signed=True), register(row, CURRENT_LIMIT, 2)
+
+
+def check_gripper_current(goal: int, limit: int):
+    if not 0 < goal <= limit <= MAX_GRIPPER_CURRENT:
+        raise RuntimeError(f"ID 9 unexpected gripper current goal/limit {goal}/{limit}")
 
 
 def max_step_ticks(period: float) -> int:
@@ -60,16 +78,13 @@ class Robot:
         self.next_health = 0.0
 
     def motor_checks(self, i, row):
-        """Shared control table checks for inspection and torque-off calibration."""
+        """Check settings that calibration must never change."""
         cfg = self.config
         return {
             "model": (register(row, 0, 2), cfg.models[i - 1]),
             "direction/profile": (row[10], cfg.drive[i - 1]),
-            "operating mode": (row[11], 5 if i == 9 and not cfg.master else 3),
             "secondary ID": (row[12], SECONDARY_TO_PRIMARY.get(i, 255)),
             "velocity limit": (register(row, 44), 131),
-            "lower limit": (register(row, 52), cfg.min_ticks[i - 1]),
-            "upper limit": (register(row, 48), cfg.max_ticks[i - 1]),
             "hardware error": (row[70], 0),
         }
 
@@ -81,15 +96,20 @@ class Robot:
         cfg = self.config
         for i, row in rows.items():
             checks = self.motor_checks(i, row)
+            checks["operating mode"] = (row[OPERATING_MODE], cfg.operating_mode(i))
+            low = register(row, LIMIT_REGISTERS["min_ticks"])
+            high = register(row, LIMIT_REGISTERS["max_ticks"])
+            checks["lower limit"] = (low, cfg.min_ticks[i - 1])
+            checks["upper limit"] = (high, cfg.max_ticks[i - 1])
             if verbose:
                 print(
-                    f"{self.name} ID {i}  model={register(row, 0, 2)}  mode={row[11]}  torque={row[64]}  "
+                    f"{self.name} ID {i}  model={register(row, 0, 2)}  mode={row[OPERATING_MODE]}  torque={row[TORQUE]}  "
                     f"fault={row[70]:#04x}  offset={register(row, HOMING_OFFSET, signed=True)}  "
                     f"ticks={register(row, 132, signed=True)}  "
-                    f"limits=[{register(row, 52)}, {register(row, 48)}]"
+                    f"limits=[{low}, {high}]"
                 )
-            for field, target in PROFILE_TARGETS.items():
-                checks[field.replace("_", " ")] = (register(row, PROFILE_REGISTERS[field]), target)
+            for field, address in PROFILE_REGISTERS.items():
+                checks[field.replace("_", " ")] = (register(row, address), getattr(cfg, field))
             for field, (actual, expected) in checks.items():
                 if actual != expected:
                     message = f"{field} is {actual}, expected {expected}"
@@ -99,10 +119,10 @@ class Robot:
             for message, ids in mismatches.items()
         ]
         if not cfg.master:
-            current = register(rows[9], 102, 2, signed=True)
-            limit = register(rows[9], 38, 2)
-            if not 0 < current <= limit <= 100:
-                errors.append(f"ID 9 unexpected gripper current goal/limit {current}/{limit}")
+            try:
+                check_gripper_current(*gripper_current(rows[9]))
+            except RuntimeError as exc:
+                errors.append(str(exc))
         # The table already contains Goal Position through Present Position.
         # Decode these same bytes so the report and checks cannot disagree.
         return self._decode(stamp, {i: row[GOAL:] for i, row in rows.items()}, errors)

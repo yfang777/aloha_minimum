@@ -47,12 +47,22 @@ class ArmConfig(Device):
     max_ticks: tuple[int, ...]
     lower: tuple[float, ...]
     upper: tuple[float, ...]
+    profile_acceleration: int
+    profile_velocity: int
 
     @property
     def master(self) -> bool:
         return self.name.startswith("master_")
 
+    def operating_mode(self, motor: int) -> int:
+        """Only the shadow gripper uses current-based position control."""
+        return 5 if motor == 9 and not self.master else 3
+
     def validate(self, start, trigger):
+        for field in ("profile_acceleration", "profile_velocity"):
+            value = getattr(self, field)
+            if type(value) is not int or not 0 <= value <= 32767:
+                raise ValueError(f"{field} must be an integer in [0, 32767]")
         for array in (self.drive, self.min_ticks, self.max_ticks):
             if len(array) != 9 or not all(type(v) is int for v in array):
                 raise ValueError(f"{self.name}: expected nine integer motor settings")
@@ -121,7 +131,15 @@ def load_config(path=CONFIG_PATH) -> Config:
             name = f"{role}_{side}"
             settings = data["arms"][name]
             model = {key: tuple(values) for key, values in data[role].items()}
-            arm = ArmConfig(name, settings["serial"], gripper=tuple(settings["gripper"]), **model)
+            arm = ArmConfig(
+                name,
+                settings["serial"],
+                gripper=tuple(settings["gripper"]),
+                # Older configuration backups used fixed zero profiles.
+                profile_acceleration=data.get("profile_acceleration", 0),
+                profile_velocity=data.get("profile_velocity", 0),
+                **model,
+            )
             arm.validate(start, trigger)
             arms[name] = arm
     if len({arm.serial for arm in arms.values()}) != len(arms):

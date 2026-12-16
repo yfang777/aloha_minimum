@@ -42,10 +42,10 @@ def arguments(argv):
     )
     calibration = commands.add_parser(
         "calibrate",
-        help="Calibrate paired offsets and motor profiles",
-        description="With arms supported, unloaded and torque off, correct paired homing offsets in EEPROM "
-        "and set profile velocity and acceleration to zero in RAM. Writes and verifies changes "
-        "without prompting. Use --dry-run to preview.",
+        help="Apply operating modes, profiles and position limits, then calibrate paired offsets",
+        description="Support the unloaded arms, keep them still and turn torque off. "
+        "Updates changed EEPROM operating modes, writes RAM profiles every time, updates position limits "
+        "and corrects paired homing offsets without prompting. Use --dry-run to preview.",
     )
     calibration.add_argument("side", choices=(*SIDES, "both"))
     calibration.add_argument(
@@ -53,7 +53,9 @@ def arguments(argv):
     )
     mode = calibration.add_mutually_exclusive_group()
     mode.add_argument(
-        "--dry-run", action="store_true", help="Preview live offset and profile changes without writes"
+        "--dry-run",
+        action="store_true",
+        help="Preview modes, profiles, limits and offsets without writes",
     )
     # Older scripts explicitly selected the behavior that is now the default.
     mode.add_argument("--apply", dest="dry_run", action="store_false", help=argparse.SUPPRESS)

@@ -1,5 +1,8 @@
 # All angles are motor radians. Each side specifies [closed, open].
 hz: 50
+# DYNAMIXEL RAM registers, shared by all arms and grippers.
+profile_acceleration: 0
+profile_velocity: 0
 start: [0, -0.96, 1.16, 0, -0.30, 0]
 trigger: 0.0
 arms:

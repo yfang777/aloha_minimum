@@ -14,11 +14,24 @@ import dynamixel_sdk as sdk
 from .config import IDS, LEGACY_ROLE, PRIMARY, SECONDARY_TO_PRIMARY, Device
 
 BAUD = 1_000_000
+OPERATING_MODE = 11
 HOMING_OFFSET = 20
 MAX_OFFSET = 1024  # Single-turn position mode
+CURRENT_LIMIT = 38
+LIMIT_REGISTERS = {"min_ticks": 52, "max_ticks": 48}
 TORQUE = 64
-PROFILE_REGISTERS = {"profile_velocity": 112, "profile_acceleration": 108}
+GOAL_CURRENT = 102
+MAX_GRIPPER_CURRENT = 100
+PROFILE_REGISTERS = {"profile_acceleration": 108, "profile_velocity": 112}
 GOAL = 116
+
+
+def supported_modes(model: int) -> tuple[int, ...]:
+    if model == 1070:  # XC430 has no current control.
+        return (1, 3, 4, 16)
+    if model in (1020, 1120):
+        return (0, 1, 3, 4, 5, 16)
+    return ()
 
 
 def device(arm: Device) -> Path:
@@ -98,11 +111,11 @@ class Bus:
         if any(row[0] for row in self.read(TORQUE, 1).values()):
             raise RuntimeError(f"{self.name}: torque must be off before calibration")
 
-    def write_profile(self, field: str, current: dict[int, int], target: dict[int, int]):
+    def write_profile(self, field: str, current: dict[int, int], target: dict[int, int], *, force=False):
         """Update one RAM register. Calibration verifies all nine physical IDs afterward."""
         if field not in PROFILE_REGISTERS or any(not 0 <= target[i] <= 32767 for i in IDS):
             raise ValueError(f"{self.name}: invalid profile setting {field}")
-        changes = {i: target[i] for i in PRIMARY if current[i] != target[i]}
+        changes = {i: target[i] for i in PRIMARY if force or current[i] != target[i]}
         # A primary RAM write also reaches its secondary. Restore distinct values last.
         secondary = {
             i: target[i]
@@ -114,15 +127,58 @@ class Bus:
                 self._require_torque_off()
                 self._write(PROFILE_REGISTERS[field], 4, values)
 
+    def _write_register(self, motor: int, address: int, value: int, size: int):
+        # Secondary ID forwarding works only for RAM. Address each physical ID directly.
+        write = {
+            1: self.packet.write1ByteTxRx,
+            2: self.packet.write2ByteTxRx,
+            4: self.packet.write4ByteTxRx,
+        }
+        self._require_torque_off()
+        result, error = write[size](self.port, motor, address, value)
+        self._check(result, f"ID {motor} write register {address}")
+        if error:
+            raise OSError(f"{self.name} ID {motor}: {self.packet.getRxPacketError(error)}")
+
+    def write_operating_mode(self, motor: int, mode: int):
+        if type(motor) is not int or motor not in IDS or type(mode) is not int:
+            raise ValueError(f"{self.name} ID {motor}: invalid operating mode request")
+        model = int.from_bytes(self.read(0, 2)[motor], "little")
+        if mode not in supported_modes(model):
+            raise ValueError(f"{self.name} ID {motor}: invalid operating mode {mode} for model {model}")
+        self._write_register(motor, OPERATING_MODE, mode, 1)
+
+    def restore_gripper_current(self, goal: int, limit: int):
+        """Undo only a documented reset of the shadow gripper's RAM current goal."""
+        if not self.name.startswith("shadow_") or not 0 < goal < limit <= MAX_GRIPPER_CURRENT:
+            raise ValueError(f"{self.name}: invalid gripper current restoration {goal}/{limit}")
+        row = self.read(0, GOAL_CURRENT + 2)[9]
+        if any(int.from_bytes(row[a : a + 2], "little") != limit for a in (CURRENT_LIMIT, GOAL_CURRENT)):
+            raise RuntimeError(f"{self.name} ID 9: gripper current changed before restoration")
+        self._write_register(9, GOAL_CURRENT, goal, 2)
+
+    def write_position_limit(self, motor: int, field: str, value: int):
+        if (
+            type(motor) is not int
+            or motor not in IDS
+            or field not in LIMIT_REGISTERS
+            or type(value) is not int
+            or not 0 <= value <= 4095
+        ):
+            raise ValueError(f"{self.name} ID {motor}: invalid position limit {field}={value}")
+        # Check the live opposite endpoint even during recovery from a partial write.
+        other = "max_ticks" if field == "min_ticks" else "min_ticks"
+        bound = int.from_bytes(self.read(LIMIT_REGISTERS[other], 4)[motor], "little")
+        low, high = (value, bound) if field == "min_ticks" else (bound, value)
+        if not 0 <= low < high <= 4095:
+            raise ValueError(f"{self.name} ID {motor}: invalid position limits [{low}, {high}]")
+        self._write_register(motor, LIMIT_REGISTERS[field], value, 4)
+
     def write_homing_offset(self, motor: int, offset: int):
         """Address a single physical secondary motor. The caller verifies position and readback."""
         if motor not in SECONDARY_TO_PRIMARY or not -MAX_OFFSET <= offset <= MAX_OFFSET:
             raise ValueError(f"{self.name} ID {motor}: invalid homing offset target {offset}")
-        self._require_torque_off()
-        result, error = self.packet.write4ByteTxRx(self.port, motor, HOMING_OFFSET, offset & 0xFFFFFFFF)
-        self._check(result, f"ID {motor} write homing offset")
-        if error:
-            raise OSError(f"{self.name} ID {motor}: {self.packet.getRxPacketError(error)}")
+        self._write_register(motor, HOMING_OFFSET, offset & 0xFFFFFFFF, 4)
 
     def torque(self, motors, enabled: bool):
         self._write(TORQUE, 1, dict.fromkeys(motors, int(enabled)))

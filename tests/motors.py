@@ -71,17 +71,31 @@ class Motors:
         elif op == 0x03:
             i = packet[4]
             row = self.rows[i]
-            assert address == HOMING_OFFSET and i in (3, 5) and not row[TORQUE]
-            assert len(packet[10:-2]) == 4
+            assert (address == HOMING_OFFSET and i in (3, 5)) or address in (11, 48, 52, 102)
+            assert not any(r[TORQUE] for r in self.rows.values())
+            payload = packet[10:-2]
+            assert len(payload) == {11: 1, 102: 2}.get(address, 4)
             self.writes.append((address, bytes([i])))
             error = self.write_error.get(i, 0)
             if not error and i != self.ignore:
-                old = struct.unpack_from("<i", row, address)[0]
-                new = struct.unpack_from("<i", packet, 10)[0]
-                position = struct.unpack_from("<i", row, 132)[0]
-                delta = old - new if row[10] & 1 else new - old
-                struct.pack_into("<i", row, address, new)
-                struct.pack_into("<i", row, 132, position + delta)
+                if address == 11:
+                    # Operating Mode resets this physical motor's RAM.
+                    row[108:116] = bytes(8)
+                    row[100:102] = row[36:38]
+                    if struct.unpack_from("<H", row)[0] != 1070:
+                        row[102:104] = row[38:40]
+                if address == 102:
+                    assert i == 9
+                if address == HOMING_OFFSET:
+                    old = struct.unpack_from("<i", row, address)[0]
+                    new = int.from_bytes(payload, "little", signed=True)
+                    position = struct.unpack_from("<i", row, 132)[0]
+                    delta = old - new if row[10] & 1 else new - old
+                    struct.pack_into("<i", row, 132, position + delta)
+                # EEPROM writes affect only the addressed physical ID.
+                row[address : address + len(payload)] = payload
+                high, low = struct.unpack_from("<II", row, 48)
+                assert 0 <= low < high <= 4095
             if row[68] == 2:
                 self.reply(i, b"", error)
         elif op == 0x83:

@@ -27,6 +27,15 @@ class Clock:
         self.seconds += delay
 
 
+class BundledPoseTests(unittest.TestCase):
+    def test_local_pose_covers_all_configured_arms(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertTrue(return_pose.POSE_FILE.resolve().is_relative_to(root))
+        arms = load_config().arms
+        targets = return_pose.load_targets(list(arms.values()), return_pose.MIN_DURATION)
+        self.assertEqual(targets.keys(), arms.keys())
+
+
 class ReturnTests(unittest.TestCase):
     def setUp(self):
         cfg = load_config()

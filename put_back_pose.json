@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "units": "radians",
+  "joint_names": [
+    "waist",
+    "shoulder",
+    "elbow",
+    "forearm_roll",
+    "wrist_angle",
+    "wrist_rotate"
+  ],
+  "source": "User-provided left master and puppet positions, copied unchanged to the corresponding right arms.",
+  "arms": {
+    "master_left": [-0.075165, -1.586136, 1.533981, -0.073631, 0.044485, -0.092039],
+    "puppet_left": [0.00767, -1.863787, 1.552389, -0.050621, 0.332874, -0.059825],
+    "master_right": [-0.075165, -1.586136, 1.533981, -0.073631, 0.044485, -0.092039],
+    "puppet_right": [0.00767, -1.863787, 1.552389, -0.050621, 0.332874, -0.059825]
+  }
+}

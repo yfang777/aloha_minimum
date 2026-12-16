@@ -12,7 +12,7 @@ source .venv/bin/activate
 python main.py status both
 python main.py calibrate both
 python main.py teleop both
-python main.py return
+python main.py return both
 ```
 
 ### Mechanical Limit, Hardware Limit, Software Limit
@@ -76,7 +76,6 @@ Operating Mode (Rigister 11, EEPROM):
 torque=3: Position Control  (Master joints, Master gripper)
 
 torque=5: Current-based Position Control  (Shadow joints, Shadow gripper)
-
 
 Code
 

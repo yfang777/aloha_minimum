@@ -10,7 +10,7 @@ from pathlib import Path
 from src.config import JOINTS, LEGACY_ROLE, PRIMARY, SIDES, ArmConfig
 from src.robot import MAX_AGE, Robot
 
-POSE_FILE = Path(__file__).resolve().parents[2] / "aloha_simple_script" / "put_back_pose.json"
+POSE_FILE = Path(__file__).resolve().parents[1] / "put_back_pose.json"
 PERIOD = 0.02
 MIN_DURATION = 5.0
 MAX_SPEED = 0.10
@@ -23,7 +23,7 @@ ARRIVAL_TIMEOUT = 5.0
 
 
 def load_targets(arms: list[ArmConfig], duration: float) -> dict[str, tuple[float, ...]]:
-    """Read the same versioned six-joint pose file as aloha_ROS/scripts/return_pose.py."""
+    """Load and validate the selected arms' six-joint poses from the repository."""
     if not math.isfinite(duration) or duration < MIN_DURATION:
         raise ValueError("--duration must be finite and at least 5 seconds")
     data = json.loads(POSE_FILE.read_text())
